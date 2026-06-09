@@ -8,6 +8,18 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import now_datetime, getdate, flt
 from datetime import datetime, timedelta
+import re
+
+
+def _parse_sefaz_datetime(value):
+    """Converte datetime ISO 8601 da SEFAZ para datetime compatível com MariaDB."""
+    if not value:
+        return None
+    try:
+        dh_clean = re.sub(r'[+-]\d{2}:\d{2}$', '', str(value).replace('T', ' '))
+        return datetime.strptime(dh_clean, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(value)[:19].replace('T', ' ')
 
 
 class NotaFiscal(Document):
@@ -145,7 +157,12 @@ class NotaFiscal(Document):
         chave += str(self.serie).zfill(3)  # serie (3)
         chave += str(self.numero).zfill(9)  # nNF (9)
         chave += "1"  # tpEmis (1) - Normal
-        chave += str(self.numero).zfill(8)  # cNF (8) - Código numérico
+        # cNF deve ser aleatório e diferente do nNF (validação SEFAZ)
+        import random
+        cnf = random.randint(10000001, 99999999)
+        while cnf == self.numero:
+            cnf = random.randint(10000001, 99999999)
+        chave += str(cnf).zfill(8)  # cNF (8) - Código numérico aleatório
         
         # Calcula dígito verificador
         dv = calcular_dv_chave_nfe(chave)
@@ -201,7 +218,7 @@ class NotaFiscal(Document):
         if self.codigo_status in ["100", "150"]:
             self.status = "Autorizada"
             self.protocolo_autorizacao = resultado.get("nProt")
-            self.data_autorizacao = resultado.get("dhRecbto")
+            self.data_autorizacao = _parse_sefaz_datetime(resultado.get("dhRecbto"))
             
             # Salva XML autorizado (procNFe)
             if resultado.get("xml_proc"):
@@ -261,6 +278,7 @@ class NotaFiscal(Document):
             file_doc.insert(ignore_permissions=True)
             
             self.danfe = file_doc.file_url
+            frappe.db.set_value(self.doctype, self.name, "danfe", file_doc.file_url)
             
         except Exception as e:
             frappe.log_error(f"Erro ao gerar DANFE: {str(e)}", "DANFE")
@@ -297,17 +315,24 @@ class NotaFiscal(Document):
         transmitter = SEFAZTransmitter(self.empresa)
         resultado = transmitter.cancelar_nfe(self.chave_acesso, self.protocolo_autorizacao, justificativa)
         
-        if resultado.get("cStat") in ["135", "155"]:
+        # 573 = Duplicidade de Evento. Pode acontecer quando o cancelamento foi aceito
+        # pela SEFAZ, mas o ERPNext não conseguiu gravar o retorno localmente.
+        if resultado.get("cStat") == "573":
+            consulta = transmitter.consultar_nfe(self.chave_acesso)
+            if consulta.get("cStat") == "101":
+                resultado = consulta
+        
+        if resultado.get("cStat") in ["101", "135", "155"]:
             self.status = "Cancelada"
-            self.mensagem_sefaz = resultado.get("xMotivo")
+            self.mensagem_sefaz = resultado.get("xMotivo") or "Cancelamento de NF-e homologado"
+            self.codigo_status = resultado.get("cStat")
             self.save(ignore_permissions=True)
-            
-            # Cria evento fiscal
-            self.criar_evento("Cancelamento", justificativa, resultado)
-            
-            # Atualiza Sales Invoice
+
             if self.sales_invoice:
                 frappe.db.set_value("Sales Invoice", self.sales_invoice, "status_fiscal", "Cancelada")
+
+            if resultado.get("cStat") in ["135", "155"]:
+                self.criar_evento("Cancelamento", justificativa, resultado)
         else:
             frappe.throw(_("Erro ao cancelar: [{0}] {1}").format(
                 resultado.get("cStat"),
@@ -353,7 +378,7 @@ class NotaFiscal(Document):
         evento.sequencia = sequencia
         evento.descricao = descricao
         evento.protocolo = resultado.get("nProt")
-        evento.data_evento = resultado.get("dhRegEvento")
+        evento.data_evento = _parse_sefaz_datetime(resultado.get("dhRegEvento"))
         evento.codigo_status = resultado.get("cStat")
         evento.mensagem = resultado.get("xMotivo")
         evento.insert(ignore_permissions=True)
